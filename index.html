@@ -11152,7 +11152,7 @@ function renderDepartmentScriptsSection(){
                 ${poolLayouts.map(l=>{
                   const ch=String(l.channel||'').trim(),vr=String(l.variant||'').trim();
                   const vis=matchesDeptScriptFilter(l);
-                  return `<th style="text-align:center;min-width:74px;max-width:115px" ${vis?'':'hidden'}>${(ch||vr)?`<div style="font-size:9.5px;font-weight:750;color:var(--teal);margin-bottom:2px">${E([ch,vr].filter(Boolean).join(' · '))}</div>`:''}${E(l.name)}</th>`;
+                  return `<th style="text-align:center;min-width:100px;max-width:140px" ${vis?'':'hidden'}>${(ch||vr)?`<div style="font-size:9.5px;font-weight:750;color:var(--teal);margin-bottom:2px">${E([ch,vr].filter(Boolean).join(' · '))}</div>`:''}${E(l.name)}<div style="margin-top:5px"><button type="button" data-emp-column-all="${E(l.id)}" aria-label="Назначить скрипт ${E(l.name)} всем сотрудникам отдела" style="min-height:24px;padding:2px 8px;font-size:10.5px;border-radius:6px">Всем</button></div></th>`;
                 }).join('')}
                 <th style="text-align:right;white-space:nowrap">Действия</th>
               </tr>
@@ -12452,6 +12452,31 @@ document.addEventListener('click',async e=>{
       dispatchEvent(new Event('trainer-blocks-changed'));
       renderOwnerView();
     }catch(err){toast(err.message);}
+    return;
+  }
+
+  const empColumnAllBtn=e.target.closest('[data-emp-column-all]');
+  if(empColumnAllBtn){
+    const layoutId=empColumnAllBtn.dataset.empColumnAll;
+    const employees=deptEmployeesList.filter(emp=>Array.isArray(emp.scriptAccess)&&!emp.scriptAccess.includes(layoutId));
+    const matrix=empColumnAllBtn.closest('#emp-script-matrix');
+    if(matrix)matrix.inert=true;
+    let updated=0;
+    try{
+      for(const emp of employees){
+        const result=await api('/api/users/'+encodeURIComponent(emp.id)+'/script-access',{
+          method:'PUT',body:JSON.stringify({scriptAccess:[...emp.scriptAccess,layoutId]})
+        });
+        emp.scriptAccess=result.user?.scriptAccess??[...emp.scriptAccess,layoutId];
+        updated++;
+      }
+      toast(employees.length?'Скрипт назначен сотрудникам: '+updated:'У всех сотрудников уже есть этот скрипт');
+    }catch(err){
+      toast('Назначено сотрудникам: '+updated+'. '+(err.message||'Не удалось сохранить остальные изменения'));
+    }finally{
+      dispatchEvent(new Event('layouts-changed'));
+      renderOwnerView();
+    }
     return;
   }
 
