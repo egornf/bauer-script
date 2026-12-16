@@ -3,8 +3,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
 const path = require('node:path');
 const os = require('node:os');
+const { gunzipSync } = require('node:zlib');
 const { Document, Packer, Paragraph, HeadingLevel, ImageRun } = require('docx');
 
 const { createAppServer } = require('../server');
@@ -1307,6 +1309,9 @@ test('BAUER OWNER Account, User Management, Security, Sessions & Audit Log', asy
     assert.equal(ivanovScripts1.status, 200);
     assert.deepEqual(ivanovScripts1.data.layouts.map(l => l.id), [scriptA.id]);
     assert.deepEqual(ivanovScripts1.data.allLayouts.map(l => l.id), [scriptA.id]);
+    const compactScripts = await ivanovClient.request('/api/scripts?compact=1');
+    const { allLayouts, ...expectedCompact } = ivanovScripts1.data;
+    assert.deepEqual(compactScripts.data, expectedCompact);
 
     // Petrov sees BOTH scriptA and scriptB
     const petrovScripts1 = await petrovClient.request('/api/scripts');
@@ -1726,6 +1731,38 @@ test('BAUER OWNER Account, User Management, Security, Sessions & Audit Log', asy
     const entry = refreshed.entries.find(e => e.title === source.title && e.text === source.text);
     assert.ok(refreshed.layouts.find(l => l.id === first.id).stages.every(s => s.entries.includes(entry.id)));
     assert.deepEqual((await post(head, [targets[0]])).data, { added: 0 });
+  });
+
+  await t.test('Gzip and compact script responses preserve data and legacy callers', async () => {
+    function rawGet(route, encoding) {
+      return new Promise((resolve, reject) => {
+        http.get(baseUrl + route, { headers: { 'Accept-Encoding': encoding } }, response => {
+          const chunks = [];
+          response.on('data', chunk => chunks.push(chunk));
+          response.on('error', reject);
+          response.on('end', () => resolve({ status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks) }));
+        }).on('error', reject);
+      });
+    }
+
+    for (const route of ['/', '/api/scripts?compact=1']) {
+      const plain = await rawGet(route, 'gzip;q=0, *;q=1');
+      const zipped = await rawGet(route, 'br, gzip');
+      assert.equal(plain.status, 200);
+      assert.equal(zipped.status, 200);
+      assert.equal(plain.headers['content-encoding'], undefined);
+      assert.equal(zipped.headers['content-encoding'], 'gzip');
+      assert.equal(zipped.headers.vary, 'Accept-Encoding');
+      assert.ok(zipped.body.length < plain.body.length);
+      assert.deepEqual(gunzipSync(zipped.body), plain.body);
+    }
+
+    const legacy = JSON.parse((await rawGet('/api/scripts', 'identity')).body);
+    const compact = JSON.parse((await rawGet('/api/scripts?compact=1', 'identity')).body);
+    assert.deepEqual(legacy.allLayouts, legacy.layouts);
+    assert.deepEqual(compact, {
+      layouts: legacy.layouts, departmentScripts: legacy.departmentScripts, scriptAccess: legacy.scriptAccess
+    });
   });
 });
 

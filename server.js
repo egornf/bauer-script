@@ -4,6 +4,8 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { promisify } = require('node:util');
+const { gzip } = require('node:zlib');
 const createObjectionAssignments = require('./objection-assignments');
 const mammoth = require('mammoth');
 const { Document, Packer, Paragraph, HeadingLevel, ImageRun } = require('docx');
@@ -16,6 +18,11 @@ const SESSION_COOKIE = 'bauer_sid';
 const CSRF_COOKIE = 'bauer_csrf';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const MAX_BODY_BYTES = 25 * 1024 * 1024; // 25 MB (for base64 gift photos and full system backups)
+const gzipAsync = promisify(gzip);
+const BULK_READ_ROUTES = new Set([
+  '/api/scripts', '/api/content', '/api/giftbase', '/api/directionbase', '/api/addresses',
+  '/api/layouts', '/api/users', '/api/trainer/managers', '/api/audit', '/api/objection-assignments'
+]);
 const isLegacySnapshotLayout = layout => /^Перед изменением/i.test(String(layout?.name || ''));
 const isAutosaveLayout = layout => Boolean(layout?.autoSaveOf) || /^Автосохранение ·/i.test(String(layout?.name || ''));
 const isHiddenLayoutVersion = layout => isLegacySnapshotLayout(layout) || isAutosaveLayout(layout);
@@ -1093,16 +1100,17 @@ async function layoutToDocxBuffer(layout, giftBase = []) {
   return Packer.toBuffer(new Document({ sections: [{ children }] }));
 }
 
-function sendJson(res, status, payload, extraHeaders = {}) {
-  const body = JSON.stringify(payload);
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    'X-Frame-Options': 'SAMEORIGIN',
-    ...extraHeaders
-  });
-  res.end(body);
+function acceptsGzip(header = '') {
+  const encodings = new Map(header.toLowerCase().split(',').map(value => {
+    const [encoding, ...params] = value.trim().split(';');
+    const quality = params.map(param => param.trim()).find(param => param.startsWith('q='));
+    return [encoding.trim(), quality ? Number(quality.slice(2)) : 1];
+  }));
+  return (encodings.get('gzip') ?? encodings.get('*') ?? 0) > 0;
+}
+
+function compressBody(body) {
+  return gzipAsync(body, { level: 4 }).catch(() => null);
 }
 
 function createAppServer(options = {}) {
@@ -1110,18 +1118,7 @@ function createAppServer(options = {}) {
   const htmlPath = options.htmlPath || INDEX_PATH;
   const store = createStore(dataDir, htmlPath, options.seedDefaultOwner !== false);
   let objectionBank;
-
-  async function sendJson(res, status, payload, extraHeaders = {}) {
-    const body = JSON.stringify(payload);
-    res.writeHead(status, {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-      'X-Frame-Options': 'SAMEORIGIN',
-      ...extraHeaders
-    });
-    res.end(body);
-  }
+  let indexResponse;
 
   // Brute-force rate limiter in memory (tracks failed attempts)
   const loginAttempts = new Map(); // key -> { count, resetAt }
@@ -1155,6 +1152,31 @@ function createAppServer(options = {}) {
     const method = (req.method || 'GET').toUpperCase();
     const ip = getClientIp(req);
     const userAgent = req.headers['user-agent'] || '';
+    const canGzip = acceptsGzip(req.headers['accept-encoding']);
+    const bulkRead = method === 'GET' && BULK_READ_ROUTES.has(pathname);
+
+    async function sendJson(res, status, payload, extraHeaders = {}) {
+      let body = JSON.stringify(payload);
+      const headers = {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'SAMEORIGIN',
+        ...extraHeaders
+      };
+      if (bulkRead && status === 200) {
+        headers.Vary = 'Accept-Encoding';
+        if (canGzip && Buffer.byteLength(body) >= 1024) {
+          const compressed = await compressBody(body);
+          if (compressed) {
+            headers['Content-Encoding'] = 'gzip';
+            body = compressed;
+          }
+        }
+      }
+      res.writeHead(status, headers);
+      res.end(body);
+    }
 
     try {
       // Static files
@@ -1168,16 +1190,30 @@ function createAppServer(options = {}) {
           return;
         }
         if (pathname === '/' || pathname === '/index.html') {
-          const html = fs.readFileSync(htmlPath, 'utf8');
+          const { mtimeMs, size } = fs.statSync(htmlPath);
+          if (indexResponse?.mtimeMs !== mtimeMs || indexResponse.size !== size) {
+            indexResponse = { mtimeMs, size, body: fs.readFileSync(htmlPath), compressed: null };
+          }
+          const currentIndex = indexResponse;
+          let compressed = null;
+          if (canGzip) {
+            currentIndex.compressed ??= compressBody(currentIndex.body);
+            compressed = await currentIndex.compressed;
+            if (!compressed) currentIndex.compressed = null;
+          }
+          const body = compressed || currentIndex.body;
           res.writeHead(200, {
             'Content-Type': 'text/html; charset=utf-8',
             'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+            'Content-Length': body.length,
+            Vary: 'Accept-Encoding',
+            ...(compressed ? { 'Content-Encoding': 'gzip' } : {}),
             'Pragma': 'no-cache',
             'Expires': '0',
             'X-Content-Type-Options': 'nosniff',
             'X-Frame-Options': 'SAMEORIGIN'
           });
-          res.end(method === 'HEAD' ? undefined : html);
+          res.end(method === 'HEAD' ? undefined : body);
           return;
         }
         if (pathname === '/objection-assignments.js') {
@@ -1637,7 +1673,6 @@ function createAppServer(options = {}) {
       if (pathname === '/api/scripts' && method === 'GET') {
         const allLayouts = (appData.layouts || []).filter(l => l && l.name && !isHiddenLayoutVersion(l));
         let resultLayouts = allLayouts;
-        let visibleAllLayouts = allLayouts;
         let deptScripts = [];
         let scriptAccess = null;
         if (auth && auth.user) {
@@ -1659,12 +1694,11 @@ function createAppServer(options = {}) {
             const filtered = allLayouts.filter(l => effectiveIds.has(String(l.id)));
             const userBlocks = (appData.trainerBlocks || []).filter(b => b && b.userId === auth.user.id);
             resultLayouts = filtered.map(l => applyTrainerBlocksToLayout(l, userBlocks));
-            visibleAllLayouts = resultLayouts;
           }
         }
         return sendJson(res, 200, {
           layouts: resultLayouts,
-          allLayouts: visibleAllLayouts,
+          ...(url.searchParams.get('compact') === '1' ? {} : { allLayouts: resultLayouts }),
           departmentScripts: deptScripts,
           scriptAccess
         });

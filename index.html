@@ -3980,7 +3980,7 @@ function clearSearch(){$('#search').value='';$('#search-results').hidden=true;}
 async function download(){
   const snapshot=clone(data);snapshot.updatedAt=Date.now();
   let layoutsToSave=[];
-  try{layoutsToSave=((await api('/api/scripts')).layouts||[]).map(l=>clone(l));}catch{}
+  try{layoutsToSave=((await fetchScriptList()).layouts||[]).map(l=>clone(l));}catch{}
   const curId=localStorage.getItem('bauer-script-choice');
   if(curId&&layoutsToSave.some(l=>l.id===curId)){layoutsToSave=layoutsToSave.map(l=>l.id===curId?{...l,data:clone(snapshot),savedAt:Date.now()}:l);}
   layoutsToSave.forEach(l=>{if(l&&l.data)l.data.gifts=[];});
@@ -4283,9 +4283,7 @@ const LDB={
   async get(k){if(k==='giftbase'){try{return await api('/api/giftbase');}catch{return null;}}if(k==='directionbase'){try{return await api('/api/directionbase');}catch{return null;}}return null;},
   async set(k,v){if(k==='giftbase'){if(!adminUnlocked)return;try{await api('/api/giftbase',{method:'PUT',body:JSON.stringify(v)});}catch(e){toast(e.message);}}if(k==='directionbase'){if(!adminUnlocked)return;try{await api('/api/directionbase',{method:'PUT',body:JSON.stringify(v)});}catch(e){toast(e.message);}}}
 };
-async function getLocalLayouts(){
-  try{return ((await api('/api/scripts')).layouts)||[];}catch{return [];}
-}
+const fetchScriptList=()=>api('/api/scripts?compact=1');
 function getCsrfCookie(){
   const m=document.cookie.match(/(?:^|;\s*)bauer_csrf=([^;]+)/);
   return m?decodeURIComponent(m[1]):'';
@@ -5320,7 +5318,6 @@ async function api_local_vault(rawPath,options={}){
   if(pathname==='/api/scripts'&&method==='GET'){
     const allLayouts=await getStoredLayouts();
     let resultLayouts=allLayouts;
-    let visibleAllLayouts=allLayouts;
     let deptScripts=[];
     if(authUser){
       let mgr=null;
@@ -5339,10 +5336,13 @@ async function api_local_vault(rawPath,options={}){
         const baseList=(filtered.length>0||hasExplicitEmpty)?filtered:allLayouts;
         const userBlocks=trainerBlocks.filter(b=>b&&b.userId===authUser.id);
         resultLayouts=baseList.map(l=>applyTrainerBlocks(l,userBlocks));
-        visibleAllLayouts=resultLayouts;
       }
     }
-    return {layouts:resultLayouts,allLayouts:visibleAllLayouts,departmentScripts:deptScripts};
+    return {
+      layouts:resultLayouts,
+      ...(uObj.searchParams.get('compact')==='1'?{}:{allLayouts:resultLayouts}),
+      departmentScripts:deptScripts
+    };
   }
 
   if(pathname==='/api/layouts-order'&&method==='PUT'){
@@ -6185,18 +6185,22 @@ $('#track').addEventListener('click',event=>{const button=event.target.closest('
 
 <script id="v3-script">
 /* Выбор скрипта в шапке + создание новых макетов в редакторе */
+let initialScriptList=fetchScriptList().catch(()=>null);
 (()=>{
 const CH='bauer-script-choice',lv=document.getElementById('layouts-view');
-const sel=document.getElementById('script-picker');let list=[];
-async function load(applyCurrent=false){
+const sel=document.getElementById('script-picker');
+let list=[],loadVersion=0;
+async function load(applyCurrent=false,request=fetchScriptList()){
+  const version=++loadVersion;
+  const res=await request.catch(()=>null);
+  if(version!==loadVersion)return;
   let hasExplicitEmpty=false;
-  try{
-    const res=await api('/api/scripts');
+  if(res){
     list=(res.layouts||[]).filter(l=>!isAutosaveVersion(l));
     if(currentUser&&currentUser.role==='OPERATOR'&&Array.isArray(currentUser.scriptAccess)&&currentUser.scriptAccess.length===0&&list.length===0){
       hasExplicitEmpty=true;
     }
-  }catch{list=[]}
+  }else{list=[]}
   if(!list.length&&!hasExplicitEmpty&&typeof seedLayouts!=='undefined')list=seedLayouts.filter(l=>!isAutosaveVersion(l));
   if(hasExplicitEmpty){
     sel.innerHTML='<option value="">Нет доступных скриптов (обратитесь к руководителю отдела)</option>';
@@ -6257,7 +6261,7 @@ addEventListener('layouts-changed',async event=>{
 });
 addEventListener('auth-changed',()=>load(true));
 addEventListener('trainer-blocks-changed',()=>load(true));
-load(true);
+load(true,initialScriptList);
 
 function bar(){
   const ed=lv.querySelector('.manual-editor');if(!ed||lv.querySelector('#new-layout-bar'))return;
@@ -8101,7 +8105,7 @@ lv.addEventListener('keydown',e=>{if(e.target.matches('[data-v4-layout-name],[da
 </script>
 <script id="gift-base">
 /* Загрузка общей базы подарков: объединяет подарки из всех сохранённых макетов и убирает их копии из макетов */
-(async()=>{
+(async(scriptList)=>{
   try{
     const rec=await LDB.get('giftbase');
     if(rec&&Array.isArray(rec.gifts)){giftDeleted.clear();(rec.deleted||[]).forEach(x=>giftDeleted.add(x));giftBase.splice(0,giftBase.length,...rec.gifts);}
@@ -8110,7 +8114,8 @@ lv.addEventListener('keydown',e=>{if(e.target.matches('[data-v4-layout-name],[da
       if(drec&&Array.isArray(drec.directions)){directionBase.splice(0,directionBase.length,...drec.directions);}
       directionReady=true;
     }catch{}
-    let layouts=[];try{layouts=(await api('/api/scripts')).layouts||[];}catch{}
+    const scripts=await scriptList;
+    const layouts=scripts?.layouts||[];
     let ch=!rec;ch=mergeGifts(data.gifts)||ch;
     for(const l of layouts)ch=mergeGifts(l&&l.data&&l.data.gifts)||ch;
     giftReady=true;
@@ -8120,7 +8125,8 @@ lv.addEventListener('keydown',e=>{if(e.target.matches('[data-v4-layout-name],[da
     renderCards();
     const lvw=document.getElementById('layouts-view');if(lvw&&!lvw.hidden&&typeof renderLayouts==='function')renderLayouts();
   }catch(e){console.warn('gift base',e);}
-})();
+})(initialScriptList);
+initialScriptList=null;
 </script>
 <script id="venue-picker">
 /* Город и зал в шапке: подставляют адрес и ориентиры в реплики типа «Адрес» */
