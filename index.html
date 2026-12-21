@@ -7168,7 +7168,7 @@ function paletteChoice(prop,value,label,active=false,index=null){
   const style=prop==='blockBg'
     ?(isClear?'background:var(--surface-alt)':LayoutModel.blockCSS({style:{blockBg:value}}))
     :(prop==='color'?(isClear?'background:var(--surface-alt);color:var(--ink)':`background:${value};color:${value}`):(isClear?'background:var(--surface-alt)':`background:${value}`));
-  const attrs=prop==='blockBg'
+  const attrs=prop==='blockBg'&&index!==null
     ?`data-v4="blockbg" data-i="${index}" data-c="${value}"`
     :`data-v4="fmt" data-p='${JSON.stringify({[prop]:value})}'`;
   return `<button type="button" class="v4-color-choice ${isClear?'is-clear':''} ${active?'active':''}" ${attrs} title="${E(label)}" style="${style}">${isClear?'✕':' '}</button>`;
