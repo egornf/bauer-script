@@ -41,6 +41,8 @@ const port = Number(process.env.PORT) || 3000;
 const host = process.env.HOST || '0.0.0.0';
 
 try {
+  const started = Date.now();
+  console.log('[startup] Opening persistent storage for asynchronous writes');
   fs.mkdirSync(safeDataDir, { recursive: true });
   // The existing Amvera deployment must not initialize a new, empty volume.
   backupBeforeUpgrade(safeDataDir, process.env.AMVERA === '1' && safeDataDir === '/data');
@@ -68,17 +70,9 @@ try {
   });
 
   server.listen(port, host, () => {
-    let ownerLogin = 'не создан';
-    try {
-      const owner = store.getOwner();
-      if (owner) ownerLogin = owner.login;
-    } catch (e) {
-      console.warn('Owner lookup warning:', e.message);
-    }
-
+    console.log('[startup] Ready in', Date.now() - started, 'ms');
     console.log('============================================================');
     console.log(`BAUER сервер запущен: http://${host}:${port}`);
-    console.log(`Владелец (OWNER): ${ownerLogin}`);
     console.log(`Директория данных: ${safeDataDir}`);
     console.log('============================================================');
   });
