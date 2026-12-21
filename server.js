@@ -6,6 +6,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { promisify } = require('node:util');
 const { gzip } = require('node:zlib');
+const { createPersistence } = require('./persistence');
 const createObjectionAssignments = require('./objection-assignments');
 const mammoth = require('mammoth');
 const { Document, Packer, Paragraph, HeadingLevel, ImageRun } = require('docx');
@@ -223,14 +224,8 @@ function extractSeedFromIndexHtml(htmlPath = INDEX_PATH) {
   return seed;
 }
 
-function createStore(dataDir = DEFAULT_DATA_DIR, htmlPath = INDEX_PATH, seedDefaultOwner = true) {
-  try {
-    fs.mkdirSync(dataDir, { recursive: true });
-  } catch (err) {
-    console.warn(`[server.js] Could not create dataDir "${dataDir}": ${err.message}. Using fallback in os.tmpdir()`);
-    dataDir = path.join(os.tmpdir(), 'bauer-data');
-    try { fs.mkdirSync(dataDir, { recursive: true }); } catch {}
-  }
+function createStore(dataDir, htmlPath, seedDefaultOwner, persistence) {
+  fs.mkdirSync(dataDir, { recursive: true });
   const files = {
     users: path.join(dataDir, 'users.json'),
     sessions: path.join(dataDir, 'sessions.json'),
@@ -241,29 +236,26 @@ function createStore(dataDir = DEFAULT_DATA_DIR, htmlPath = INDEX_PATH, seedDefa
 
   function readJson(filePath, fallback) {
     try {
-      if (!fs.existsSync(filePath)) return fallback;
-      return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    } catch {
-      return fallback;
+      const value = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (Array.isArray(fallback) ? !Array.isArray(value) : !value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error('Некорректное хранилище ' + path.basename(filePath));
+      }
+      return value;
+    } catch (err) {
+      if (err.code === 'ENOENT') return fallback;
+      throw err;
     }
   }
 
-  function writeJsonAtomic(filePath, data, strict = false) {
+  // Synchronous initialization only, before the server starts accepting traffic.
+  function writeJsonAtomic(filePath, data) {
     const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
     try {
       fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8' });
       fs.renameSync(tmp, filePath);
     } catch (err) {
-      if (strict) {
-        try { fs.unlinkSync(tmp); } catch {}
-        throw err;
-      }
-      try {
-        fs.writeFileSync(filePath, JSON.stringify(data, null, 2), { encoding: 'utf8' });
-      } catch (fallbackErr) {
-        console.error('writeJson error:', filePath, fallbackErr.message);
-      }
-      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+      try { fs.unlinkSync(tmp); } catch {}
+      throw err;
     }
   }
 
@@ -272,9 +264,11 @@ function createStore(dataDir = DEFAULT_DATA_DIR, htmlPath = INDEX_PATH, seedDefa
   let audit = readJson(files.audit, []);
   let appData = readJson(files.appData, null);
   let sharedThemes = readJson(files.sharedThemes, []);
-  function saveSharedThemes() {
-    writeJsonAtomic(files.sharedThemes, sharedThemes);
-  }
+  const saveSharedThemes = persistence.writer(files.sharedThemes, () => sharedThemes);
+  const saveSessions = persistence.writer(files.sessions, () => sessions);
+  const saveAppData = persistence.writer(files.appData, () => appData);
+  const queueUsers = persistence.writer(files.users, () => users);
+  const queueAudit = persistence.writer(files.audit, () => audit);
 
   if (!appData) {
     const seed = extractSeedFromIndexHtml(htmlPath);
@@ -361,22 +355,14 @@ function createStore(dataDir = DEFAULT_DATA_DIR, htmlPath = INDEX_PATH, seedDefa
     if (ownerCount > 1) {
       throw new Error('Нарушение инварианта: в системе может быть только один OWNER.');
     }
-    writeJsonAtomic(files.users, users);
-  }
-
-  function saveSessions() {
-    writeJsonAtomic(files.sessions, sessions);
+    queueUsers();
   }
 
   function saveAudit() {
     if (audit.length > 2500) {
       audit = audit.slice(-2500);
     }
-    writeJsonAtomic(files.audit, audit);
-  }
-
-  function saveAppData() {
-    writeJsonAtomic(files.appData, appData);
+    queueAudit(true);
   }
 
   function logEvent({ action, actor, target = null, ip = '', userAgent = '', details = {}, status = 'success' }, { persist = true } = {}) {
@@ -404,7 +390,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, htmlPath = INDEX_PATH, seedDefa
     const now = Date.now();
     const before = sessions.length;
     sessions = sessions.filter(s => s.expiresAt > now && !s.revoked);
-    if (sessions.length !== before) saveSessions();
+    if (sessions.length !== before) saveSessions(true);
   }
 
   return {
@@ -493,7 +479,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, htmlPath = INDEX_PATH, seedDefa
       const interval = 30000;
       if (now - session.lastActiveAt > interval) {
         session.lastActiveAt = now;
-        saveSessions();
+        saveSessions(true);
       }
     },
     revokeSessionById: (sessionId) => {
@@ -513,10 +499,18 @@ function createStore(dataDir = DEFAULT_DATA_DIR, htmlPath = INDEX_PATH, seedDefa
     getAudit: () => audit,
     logEvent,
     getAppData: () => appData,
-    saveAssignedLayouts(layouts) {
-      writeJsonAtomic(files.appData, { ...appData, layouts }, true);
+    async saveAssignedLayouts(layouts) {
+      const previous = appData.layouts;
       appData.layouts = layouts;
+      saveAppData();
+      try {
+        await persistence.commit();
+      } catch (err) {
+        if (appData.layouts === layouts) appData.layouts = previous;
+        throw err;
+      }
     },
+    flush: persistence.flushAll,
     saveAppData,
     getSharedThemes: () => sharedThemes,
     addSharedTheme: (t) => { sharedThemes.push(t); saveSharedThemes(); return t; },
@@ -1116,7 +1110,8 @@ function compressBody(body) {
 function createAppServer(options = {}) {
   const dataDir = options.dataDir || DEFAULT_DATA_DIR;
   const htmlPath = options.htmlPath || INDEX_PATH;
-  const store = createStore(dataDir, htmlPath, options.seedDefaultOwner !== false);
+  const persistence = createPersistence(options.persistence);
+  const store = createStore(dataDir, htmlPath, options.seedDefaultOwner !== false, persistence);
   let objectionBank;
   let indexResponse;
 
@@ -1146,7 +1141,8 @@ function createAppServer(options = {}) {
     loginAttempts.delete(key);
   }
 
-  const server = http.createServer(async (req, res) => {
+  const lastWarning = new Map();
+  const server = http.createServer(persistence.handle(async (req, res) => {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const pathname = url.pathname;
     const method = (req.method || 'GET').toUpperCase();
@@ -1154,8 +1150,26 @@ function createAppServer(options = {}) {
     const userAgent = req.headers['user-agent'] || '';
     const canGzip = acceptsGzip(req.headers['accept-encoding']);
     const bulkRead = method === 'GET' && BULK_READ_ROUTES.has(pathname);
+    const started = Date.now();
+    res.once('close', () => {
+      const ms = Date.now() - started;
+      if (ms < 3000 && res.statusCode < 500) return;
+      // No query params, account IDs, request bodies or individual employee names.
+      const route = bulkRead || ['/', '/health', '/api/health', '/api/admin/status', '/api/admin/login'].includes(pathname)
+        ? pathname : 'other';
+      if (Date.now() - (lastWarning.get(route) || 0) < 30000) return;
+      lastWarning.set(route, Date.now());
+      console.warn('[response]', route, res.writableFinished ? res.statusCode : 'disconnected', ms + 'ms');
+    });
 
     async function sendJson(res, status, payload, extraHeaders = {}) {
+      try {
+        await persistence.commit();
+      } catch {
+        status = 503;
+        extraHeaders = {};
+        payload = { error: 'Не удалось подтвердить сохранение на сервере. Проверьте данные перед повтором.' };
+      }
       let body = JSON.stringify(payload);
       const headers = {
         'Content-Type': 'application/json; charset=utf-8',
@@ -1180,7 +1194,7 @@ function createAppServer(options = {}) {
 
     try {
       // Static files
-      if (!pathname.startsWith('/api/')) {
+      if (!pathname.startsWith('/api/') || pathname === '/api/health') {
         if (method !== 'GET' && method !== 'HEAD') {
           return sendJson(res, 405, { error: 'Метод не поддерживается.' });
         }
@@ -1615,7 +1629,7 @@ function createAppServer(options = {}) {
         if (method === 'GET') return sendJson(res, 200, model.catalog);
         const result = model.assign(body);
         if (result.added) {
-          store.saveAssignedLayouts(result.layouts);
+          await store.saveAssignedLayouts(result.layouts);
           store.logEvent({ action: 'objections.assign', actor: auth.user, ip, userAgent, target: body.title,
             details: { added: result.added, targets: body.targets.map(t => ({ layoutId: t.layoutId, stage: t.title })) } });
         }
@@ -3648,7 +3662,7 @@ function createAppServer(options = {}) {
       const status = err.status || 500;
       return sendJson(res, status, { error: err.message || 'Внутренняя ошибка сервера.' });
     }
-  });
+  }));
 
   return { server, store };
 }

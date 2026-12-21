@@ -306,7 +306,7 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 @media screen and (max-height:600px){.workspace{min-height:500px}.app-header{height:52px}.app-switcher{min-height:44px}.stepper{min-height:58px}}
 @media(prefers-reduced-motion:reduce){button{transition:none}}
 </style>
-<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin=""><link href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700;800&amp;display=swap&amp;subset=cyrillic" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin=""><link media="print" onload="this.media='all'" href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700;800&amp;display=swap&amp;subset=cyrillic" rel="stylesheet">
 <style id="redesign-v2">
 /* ===== BAUER Navigator · redesign layer v2 ===== */
 @media screen{
@@ -2469,7 +2469,111 @@ dialog{border-radius:22px;border:1px solid var(--line)}
 </style>
 
 </head>
-<body>
+<body class="auth-locked">
+<style>
+#bauer-connection{position:fixed;inset:0;z-index:2147483646;display:grid;place-items:center;background:#e7eeec;color:#122f43;font:16px/1.45 Onest,Arial,sans-serif;padding:16px}
+#bauer-connection[hidden],#bauer-connection [hidden]{display:none!important}
+#bauer-connection .connection-card{max-width:100%;width:400px;background:#fff;border:1px solid #cfdfdb;border-radius:20px;box-shadow:0 12px 40px #122f4314;padding:28px;text-align:center}
+#bauer-connection .connection-brand{font-size:16px;letter-spacing:.16em;font-weight:800;margin-bottom:14px}
+#bauer-connection .connection-brand::before{content:"";display:inline-block;width:11px;height:11px;background:#e6a21d;border-radius:2px;transform:rotate(45deg);margin-right:10px}
+#connection-title{font-size:20px;font-weight:700}
+#connection-detail{margin-top:6px;font-size:14px;color:#526762}
+#connection-retry{margin-top:14px;padding:9px 16px;background:#007e74;color:white;font-weight:700;border:0;border-radius:10px;cursor:pointer;white-space:nowrap}
+#bauer-connection.compact{inset:auto 16px 16px auto;padding:0;background:transparent;max-width:calc(100% - 32px)}
+#bauer-connection.compact .connection-card{display:flex;align-items:center;gap:14px;width:auto;text-align:left;padding:14px 18px;border-radius:14px}
+#bauer-connection.compact .connection-brand{display:none}
+#bauer-connection.compact #connection-title{font-size:15px}
+#bauer-connection.compact #connection-detail{font-size:13px;margin-top:2px}
+#bauer-connection.compact #connection-retry{margin:0}
+</style>
+<div id="bauer-connection">
+  <div class="connection-card">
+    <div role="status" aria-live="polite">
+      <div class="connection-brand">BAUER</div>
+      <div id="connection-title">Открываем рабочее место…</div>
+      <div id="connection-detail">Проверяем подключение</div>
+    </div>
+    <button type="button" id="connection-retry" hidden>Повторить</button>
+  </div>
+</div>
+<script>
+const bauerConnection = (() => {
+  const panel=document.getElementById('bauer-connection');
+  const title=document.getElementById('connection-title');
+  const detail=document.getElementById('connection-detail');
+  const retry=document.getElementById('connection-retry');
+  let starting=true,attempt=0,timer,probing=false,problem=false,lastLoss=0;
+  const waiting=new Set();
+  function display(){
+    panel.hidden=!starting&&!problem;
+    panel.classList.toggle('compact',!starting);
+    retry.hidden=!problem;
+    retry.disabled=probing;
+    title.textContent=problem?'Нет ответа от сервера':starting?'Открываем рабочее место…':'';
+    detail.textContent=probing?'Проверяем связь…':problem?'Повторим подключение автоматически.':'Загружаем данные';
+  }
+  // Show a recovery action even if the HTML stream stops before the application code.
+  const watchdog=setTimeout(()=>{
+    if(!starting)return;
+    problem=true;display();
+    detail.textContent='Страница загрузилась не полностью.';
+    retry.onclick=()=>location.reload();
+  },10000);
+  function schedule(){
+    if(timer||probing||!problem)return;
+    const delay=Math.min(30000,1500*2**Math.min(attempt++,5));
+    timer=setTimeout(probe,delay+Math.random()*500);
+  }
+  function lost(){
+    if(Date.now()-lastLoss>60000)attempt=0;
+    lastLoss=Date.now();
+    problem=true;display();schedule();
+  }
+  function resume(status){
+    clearTimeout(timer);timer=null;
+    problem=false;display();
+    for(const resolve of waiting)resolve(status);
+    waiting.clear();
+  }
+  async function probe(){
+    if(probing||!problem)return;
+    clearTimeout(timer);timer=null;
+    probing=true;display();
+    try{
+      const {response,result}=await fetchJSON('/api/admin/status',{method:'GET',cache:'no-store'});
+      if(!response.ok||typeof result?.unlocked!=='boolean')throw new Error();
+      if(adminUnlocked&&currentUser){
+        if(!result.unlocked)lockExpiredSession();
+        else if(result.user?.id!==currentUser.id){
+          // A different employee logged in from another tab.
+          location.reload();return;
+        }else if(result.csrfToken)csrfToken=result.csrfToken;
+      }
+      resume({response,result});
+    }catch{}finally{probing=false;display();schedule();}
+  }
+  function ready(){
+    clearTimeout(watchdog);
+    retry.onclick=probe;
+    starting=false;display();
+  }
+  function begin(){
+    clearTimeout(watchdog);
+    retry.onclick=probe;
+    starting=true;display();
+  }
+  function wait(){
+    return new Promise(resolve=>{waiting.add(resolve);lost();});
+  }
+  if(location.protocol!=='file:'&&!/\.github\.io$/i.test(location.hostname)){
+    addEventListener('offline',lost);
+    addEventListener('online',probe);
+  }
+  retry.onclick=probe;
+  display();
+  return {begin,ready,wait,lost,get disconnected(){return problem;}};
+})();
+</script>
 <header class="app-header"><div class="brand">BAUER<small>НАВИГАТОР РАЗГОВОРА</small></div><div class="tools"><span class="status" id="status">Скрипт готов к работе</span><button class="quiet all-button" id="all-objections">Все возражения</button><button class="quiet" id="edit" aria-pressed="false">Редактор</button><button id="download">Скачать HTML</button></div></header>
 <nav class="app-switcher" aria-label="Разделы сайта"><div class="switcher-tabs"><button id="script-tab" class="section-tab active" aria-pressed="true">Скрипт</button><button id="gifts-tab" class="section-tab" aria-pressed="false" hidden="">Подарки</button><button id="sms-tab" class="section-tab" aria-pressed="false">Помощник СМС</button><button id="objections-tab" class="section-tab" aria-pressed="false">Возражения</button><button id="layouts-tab" class="section-tab protected-tab" aria-pressed="false"><svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><rect x="4" y="9" width="12" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"></rect><path d="M6 9V6a4 4 0 0 1 8 0v3" fill="none" stroke="currentColor" stroke-width="1.5"></path></svg>Макеты</button><button id="venues-tab" class="section-tab" aria-pressed="false">Площадки и расписание</button></div><span class="switcher-hint">Рабочее пространство оператора</span></nav>
 <main class="workspace">
@@ -4280,59 +4384,74 @@ const VaultCrypto={
 };
 
 const LDB={
-  async get(k){if(k==='giftbase'){try{return await api('/api/giftbase');}catch{return null;}}if(k==='directionbase'){try{return await api('/api/directionbase');}catch{return null;}}return null;},
+  async get(k){if(k==='giftbase'){try{return await api('/api/giftbase',{retryRead:true});}catch{return null;}}if(k==='directionbase'){try{return await api('/api/directionbase',{retryRead:true});}catch{return null;}}return null;},
   async set(k,v){if(k==='giftbase'){if(!adminUnlocked)return;try{await api('/api/giftbase',{method:'PUT',body:JSON.stringify(v)});}catch(e){toast(e.message);}}if(k==='directionbase'){if(!adminUnlocked)return;try{await api('/api/directionbase',{method:'PUT',body:JSON.stringify(v)});}catch(e){toast(e.message);}}}
 };
-const fetchScriptList=()=>api('/api/scripts?compact=1');
+const fetchScriptList=(retryRead=false)=>api('/api/scripts?compact=1',{retryRead});
+function lockExpiredSession(){
+  const wasActive=Boolean(adminUnlocked||currentUser);
+  adminUnlocked=false;currentUser=null;csrfToken=null;
+  if(!wasActive)return;
+  dispatchEvent(new Event('auth-changed'));
+  window.dispatchEvent(new CustomEvent('bauer:auth-changed'));
+  ensureAdmin(()=>updateHeaderBadge());
+}
 function getCsrfCookie(){
   const m=document.cookie.match(/(?:^|;\s*)bauer_csrf=([^;]+)/);
   return m?decodeURIComponent(m[1]):'';
 }
 
-async function api(path,options={}){
-  if(localMode)return api_local_vault(path,options);
+function api(path,options={}){
+  return localMode?api_local_vault(path,options):api_remote(path,options);
+}
+
+// Limit the wait for headers and the JSON body together. A mutation may already
+// have reached the server when the connection drops, so never replay it here.
+async function fetchJSON(path,options){
+  const read=(options.method||'GET').toUpperCase()==='GET';
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),read?10000:30000);
   try{
-    return await api_remote(path,options);
-  }catch(err){
-    if(err&&(err.fallbackToLocal||err.status===404||/Маршрут не найден/i.test(err.message||''))){
-      if(err.fallbackToLocal&&location.protocol==='file:')localMode=true;
-      return api_local_vault(path,options);
-    }
-    throw err;
-  }
+    const response=await fetch(path,{...options,credentials:'same-origin',signal:controller.signal});
+    const result=await response.json();
+    if(response.status>=500||response.status===408)throw new Error();
+    return {response,result};
+  }catch{
+    const message=read?'Сервер не ответил. Проверьте подключение.':'Сервер не подтвердил действие. Проверьте результат перед повтором.';
+    throw Object.assign(new Error(message),{connectionLost:true});
+  }finally{clearTimeout(timeout);}
 }
 
 async function api_remote(path,options={}){
-  const token=csrfToken||getCsrfCookie();
-  const headers={...(options.body?{'Content-Type':'application/json'}:{}),...(token?{'X-CSRF-Token':token}:{}),...(options.headers||{})};
-  let response;
-  try{
-    response=await fetch(path,{...options,credentials:'same-origin',headers});
-  }catch{
-    const e=new Error('Локальный сервер недоступен');e.fallbackToLocal=true;throw e;
-  }
-  const ct=response.headers.get('content-type')||'';
-  if(response.status===404&&!ct.includes('application/json')){
-    const e=new Error('Статический хостинг');e.fallbackToLocal=true;throw e;
-  }
-  let result;
-  try{result=await response.json();}catch{
-    const e=new Error('Сервис временно недоступен');e.fallbackToLocal=true;throw e;
+  let response,result;
+  const {retryRead=false,...request}=options;
+  const read=(request.method||'GET').toUpperCase()==='GET';
+  const account=currentUser?.id;
+  for(;;){
+    const token=csrfToken||getCsrfCookie();
+    const headers={...(request.body?{'Content-Type':'application/json'}:{}),...(token?{'X-CSRF-Token':token}:{}),...(request.headers||{})};
+    try{
+      ({response,result}=await fetchJSON(path,{...request,headers}));
+      if(path==='/api/admin/status'&&response.ok&&typeof result?.unlocked!=='boolean')throw new Error('Некорректный ответ сервера.');
+      break;
+    }catch(err){
+      if(!read||!retryRead){
+        bauerConnection.lost();
+        throw err;
+      }
+      const status=await bauerConnection.wait();
+      if(path==='/api/admin/status'){({response,result}=status);break;}
+      if(account&&account!==currentUser?.id)throw new Error('Сеанс изменился.');
+    }
   }
   if(result&&result.csrfToken)csrfToken=result.csrfToken;
-  if(result&&result.user!==undefined)currentUser=result.user;
+  if(result&&result.user!==undefined&&(!currentUser||result.user?.id===currentUser.id||path.startsWith('/api/admin/')||path==='/api/owner/recover'))currentUser=result.user;
   if(result&&result.mustChangePassword&&typeof showChangeTempPasswordModal==='function'){showChangeTempPasswordModal();}
   if(!response.ok){
     if(response.status===401){
-      const wasLoggedIn = Boolean(adminUnlocked || currentUser);
-      adminUnlocked=false;
-      currentUser=null;
-      if (wasLoggedIn) {
-        dispatchEvent(new Event('auth-changed')); 
-        window.dispatchEvent(new CustomEvent('bauer:auth-changed'));
-      }
+      lockExpiredSession();
     }
-    const error=new Error(result.error||'Не удалось выполнить действие.');
+    const error=new Error(result?.error||'Не удалось выполнить действие.');
     error.status=response.status;
     throw error;
   }
@@ -5608,9 +5727,9 @@ function setTab(name){document.querySelectorAll('.section-tab').forEach(button=>
 function showScript(index=current,tab='script'){$('#sms-view').hidden=true;$('#objections-view').hidden=true;$('#layouts-view').hidden=true;$('.workspace').hidden=false;$('#edit').hidden=false;$('#all-objections').hidden=false;setTab(tab);go(index);}
 function showGifts(){const i=data.stages.findIndex(s=>s.showGifts&&!s.hidden);if(i<0){toast('Выберите блок для подарков в редакторе макета.');return;}showScript(i,'gifts');$(`#stage-${i} .stage-body`).scrollTop=0;}
 function showSMS(){openSmsBuilder();}
-async function ensureAdmin(action){
+async function ensureAdmin(action,knownStatus){
   try{
-    const state=await api('/api/admin/status');
+    const state=knownStatus||await api('/api/admin/status',{retryRead:!adminUnlocked});
     currentUser=state.user||null;
     if(state.csrfToken)csrfToken=state.csrfToken;
     if(state.unlocked){
@@ -5630,7 +5749,7 @@ async function ensureAdmin(action){
     const recBtn=document.getElementById('open-owner-recovery');
     if(recBtn)recBtn.hidden=authSetup;
     $('#auth-form').hidden=false;$('#owner-signin').hidden=true;
-    $('#auth-dialog').showModal();
+    if(!$('#auth-dialog').open)$('#auth-dialog').showModal();
   }catch(error){toast(error.message);}
 }
 async function handleEditing(){await ensureAdmin(async()=>{await openLayouts();selectEditorStage(data.stages[current].id);});}
@@ -5738,8 +5857,12 @@ $('#gift-upload').addEventListener('change',async event=>{
   try{const photo=await resizeGift(file);if(uploadContext==='draft'){updateDraftPhoto(uploadGiftId,photo);return;}const gift=data.gifts.find(g=>g.id===uploadGiftId);if(!gift)return;const previous=gift.photo;gift.photo=photo;try{await publishCurrent();renderCards();toast('Фото подарка сохранено');}catch(error){gift.photo=previous;throw error;}}
   catch(error){toast(error.message);}
 });
-async function loadSharedContent(){if(offline)return;try{const result=await api('/api/content');if(valid(result.data)&&Number(result.data.updatedAt)>Number(data.updatedAt||0)){data=migrateWorking(result.data);try{localStorage.setItem(KEY,JSON.stringify({...data,gifts:[]}));}catch{}renderCards();$('#status').textContent='Рабочая версия загружена';}}catch{}}
-renderCards();loadSharedContent();
+async function loadSharedContent(){if(offline)return;try{const result=await api('/api/content');if(!scriptChosen&&valid(result.data)&&Number(result.data.updatedAt)>Number(data.updatedAt||0)){data=migrateWorking(result.data);try{localStorage.setItem(KEY,JSON.stringify({...data,gifts:[]}));}catch{}renderCards();$('#status').textContent='Рабочая версия загружена';}}catch{}}
+renderCards();
+bauerConnection.begin();
+const initialAuth=api('/api/admin/status',{retryRead:true});
+let scriptChosen=false;
+if(!localMode)loadSharedContent();
 
 $('#track').addEventListener('click',event=>{if(event.target.closest('[data-open-sms]'))openSmsBuilder();});
 </script>
@@ -5774,7 +5897,7 @@ $('#track').addEventListener('click',event=>{if(event.target.closest('[data-open
 .assignment-empty{padding:12px 0}
 @media(max-width:780px){.assignment-grid{grid-template-columns:1fr}.assignment-list{max-height:260px}.assignment-targets{max-height:42vh}}
 </style>
-<script id="objection-assignment-model" src="objection-assignments.js"></script>
+<script id="objection-assignment-model" defer src="objection-assignments.js"></script>
 <script id="objection-assignment-screen">
 const objectionSetup=(()=>{
   const root=document.getElementById('objections-view');
@@ -6185,7 +6308,7 @@ $('#track').addEventListener('click',event=>{const button=event.target.closest('
 
 <script id="v3-script">
 /* Выбор скрипта в шапке + создание новых макетов в редакторе */
-let initialScriptList=fetchScriptList().catch(()=>null);
+let initialScriptList=initialAuth.then(st=>st.unlocked||localMode?fetchScriptList(true):null).catch(()=>null);
 (()=>{
 const CH='bauer-script-choice',lv=document.getElementById('layouts-view');
 const sel=document.getElementById('script-picker');
@@ -6200,7 +6323,7 @@ async function load(applyCurrent=false,request=fetchScriptList()){
     if(currentUser&&currentUser.role==='OPERATOR'&&Array.isArray(currentUser.scriptAccess)&&currentUser.scriptAccess.length===0&&list.length===0){
       hasExplicitEmpty=true;
     }
-  }else{list=[]}
+  }else if(!localMode){return;}else{list=[]}
   if(!list.length&&!hasExplicitEmpty&&typeof seedLayouts!=='undefined')list=seedLayouts.filter(l=>!isAutosaveVersion(l));
   if(hasExplicitEmpty){
     sel.innerHTML='<option value="">Нет доступных скриптов (обратитесь к руководителю отдела)</option>';
@@ -6220,6 +6343,7 @@ async function pick(id,silent){
   try{
     const l=list.find(x=>x.id===id);if(!l)return;
     const d=migrateWorking(l.data);
+    scriptChosen=true;
     data=d;
     try{localStorage.setItem(KEY,JSON.stringify({...data,gifts:[]}))}catch{}
     localStorage.setItem(CH,id);current=0;
@@ -6259,9 +6383,17 @@ addEventListener('layouts-changed',async event=>{
   const draft=updateSnapshot(editorLayoutId,editorDraft);
   if(draft!==editorDraft){editorDraft=draft;rememberDraft();if(!lv.hidden)renderLayouts();}
 });
-addEventListener('auth-changed',()=>load(true));
+addEventListener('auth-changed',()=>{
+  if(!adminUnlocked||!currentUser){loadVersion++;list=[];sel.replaceChildren();return;}
+  bauerConnection.begin();
+  load(true,fetchScriptList(true)).finally(()=>bauerConnection.ready());
+});
 addEventListener('trainer-blocks-changed',()=>load(true));
-load(true,initialScriptList);
+const firstSelection=load(true,initialScriptList);
+initialAuth.then(async st=>{
+  if(st.unlocked)await firstSelection;
+  bauerConnection.ready();
+});
 
 function bar(){
   const ed=lv.querySelector('.manual-editor');if(!ed||lv.querySelector('#new-layout-bar'))return;
@@ -6326,7 +6458,9 @@ function renderAddresses(){
 async function setWorking(ids,working){const next=smsSource.venues.map(v=>ids.includes(v.id)?{...v,unavailable:!working}:v);try{await persist(next);toast(ids.length>1?(working?'Все залы города включены':'Все залы города выключены'):(working?'Зал работает':'Зал отключён'));}catch(e){toast(e.message);renderAddresses();}}
 function applyVenues(venues){smsSource.venues=venues;syncCities();$('#sms-data').textContent=JSON.stringify(smsSource).replace(/</g,'\\u003c');if(smsInitialized){const v=venues.find(v=>v.id===smsValues.hall&&v.city===smsValues.city);if(!v||v.unavailable)smsValues.hall='';if(!smsCities.includes(smsValues.city)){smsValues.city='';$('#sms-city').value='';}smsValues.route='';smsHallOptions();$('#sms-hall').value=smsValues.hall;updateSmsPreview();}renderAddresses();}
 async function persist(venues){if(!addressesReady)throw new Error('Дождитесь загрузки адресов.');const result=await api('/api/addresses',{method:'PUT',body:JSON.stringify({venues,revision})});revision=result.revision;applyVenues(result.venues);}
-api('/api/addresses').then(result=>{revision=result.revision;addressesReady=true;applyVenues(result.venues);}).catch(error=>toast('Не удалось загрузить адреса: '+error.message));
+const initialAddresses=api('/api/addresses',{retryRead:true});
+window.bauerAddressesReady=initialAddresses;
+initialAddresses.then(result=>{revision=result.revision;addressesReady=true;applyVenues(result.venues);}).catch(error=>toast('Не удалось загрузить адреса: '+error.message));
 function editor(id){editingId=id;const v=smsSource.venues.find(v=>v.id===id)||{city:'',hall:'',address:'',route:''};$('#address-dialog').innerHTML=`<h2 id="address-title">${id?'Редактировать площадку':'Новая площадка'}</h2><form id="address-form">${[['city','Город',150],['hall','Зал',250],['address','Адрес',1000],['route','Ориентиры',6000]].map(([k,l,max])=>`<label for="addr-${k}">${l}</label>${k==='route'?`<textarea id="addr-${k}" name="${k}" rows="5" maxlength="${max}" required>${escapeHTML(v[k])}</textarea>`:`<input id="addr-${k}" name="${k}" maxlength="${max}" required value="${escapeHTML(v[k])}">`}`).join('')}<label class="address-check"><input type="checkbox" name="unavailable" ${v.unavailable?'checked':''}> Сейчас площадка недоступна</label>${v.conflict?`<p class="editor-help">${escapeHTML(v.note||'Есть противоречия в маршруте.')}</p><label class="address-check"><input type="checkbox" name="resolved"> Маршрут уточнён, противоречия устранены</label>`:''}<p id="address-error" role="alert"></p><div><button type="submit" class="primary">Сохранить</button> <button type="button" id="address-cancel">Отмена</button></div></form>`;$('#address-dialog').showModal();$('#addr-city').focus();}
 $('#venues-tab').addEventListener('click',()=>{
   if(canOpenPresentationSchedule()&&typeof window.openPlanPanel==='function')window.openPlanPanel();
@@ -6999,12 +7133,12 @@ let userCustomColors=[];
 const normalizeUserColor=value=>/^#[0-9a-f]{6}$/i.test(String(value||'').trim())?String(value).trim().toLowerCase():'';
 const uniqueUserColors=colors=>[...new Set((Array.isArray(colors)?colors:[]).map(normalizeUserColor).filter(Boolean))].slice(0,USER_COLOR_LIMIT);
 function userColorStorageKey(){const login=currentUser?.login||localStorage.getItem('bauer-current-login')||'guest';return `bauer-user-colors:${login}`;}
-function rememberUserColors(){
+function rememberUserColors(persist=true){
   userCustomColors=uniqueUserColors(userCustomColors);
   try{localStorage.setItem(userColorStorageKey(),JSON.stringify(userCustomColors));}catch{}
   if(currentUser){
     currentUser.customColors=[...userCustomColors];
-    api('/api/user/preferences',{method:'POST',body:JSON.stringify({customColors:userCustomColors})}).catch(()=>{});
+    if(persist)api('/api/user/preferences',{method:'POST',body:JSON.stringify({customColors:userCustomColors})}).catch(()=>{});
   }
 }
 function rememberUserColor(color){
@@ -7015,9 +7149,8 @@ async function loadUserColors(){
   let saved=[];try{saved=JSON.parse(localStorage.getItem(userColorStorageKey())||'[]')}catch{}
   userCustomColors=uniqueUserColors([...(currentUser?.customColors||[]),...saved]);
   if(!currentUser)return;
-  try{const response=await api('/api/user/preferences');if(response?.ok&&Array.isArray(response.customColors)){userCustomColors=uniqueUserColors(response.customColors);rememberUserColors();}}catch{}
+  try{const response=await api('/api/user/preferences');if(response?.ok&&Array.isArray(response.customColors)){userCustomColors=uniqueUserColors(response.customColors);rememberUserColors(false);}}catch{}
 }
-window.addEventListener('bauer:auth-changed',()=>{void loadUserColors();});
 window.addEventListener('auth-changed',()=>{void loadUserColors();});
 setTimeout(()=>{void loadUserColors();},0);
 const st=()=>selectedEditorStage(),gid=()=>'g'+Date.now().toString(36)+Math.random().toString(36).slice(2,6),did=()=>'d'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
@@ -8163,7 +8296,7 @@ city.addEventListener('change',()=>{
 hall.addEventListener('change',refresh);
 fill();
 if(typeof applyVenues==='function'){const orig=applyVenues;applyVenues=function(v){orig(v);fill();try{renderCards()}catch{}};}
-api('/api/addresses').then(r=>{if(r&&r.revision>0&&Array.isArray(r.venues)){try{applyVenues(r.venues)}catch{smsSource.venues=r.venues;fill()}try{renderCards()}catch{}}}).catch(()=>{});
+window.bauerAddressesReady.then(r=>{if(r&&r.revision>0&&Array.isArray(r.venues)){try{applyVenues(r.venues)}catch{smsSource.venues=r.venues;fill()}try{renderCards()}catch{}}}).catch(()=>{});
 })();
 </script>
 <style id="plan-styles">@media screen{
@@ -10699,8 +10832,8 @@ if(recDlgEl){
 async function performLogout(){
   try{
     await api('/api/admin/logout',{method:'POST',body:'{}'});
-  }catch{}
-  adminUnlocked=false;currentUser=null;
+  }catch(e){toast('Выход не подтверждён. Повторите после восстановления связи.');return;}
+  adminUnlocked=false;currentUser=null;csrfToken=null;
   try { localStorage.removeItem('bauer-current-login'); } catch (e) {}
   if (typeof window.refreshUserTheme === 'function') window.refreshUserTheme();
   updateHeaderBadge();
@@ -10714,7 +10847,7 @@ addEventListener('auth-changed',()=>{
   updateHeaderBadge();
 });
 
-api('/api/admin/status').then(st=>{
+initialAuth.then(st=>{
   adminUnlocked=Boolean(st.unlocked);
   currentUser=st.user||null;
   if(st.csrfToken)csrfToken=st.csrfToken;
@@ -10731,7 +10864,7 @@ api('/api/admin/status').then(st=>{
     return;
   }
   if(!adminUnlocked||!currentUser){
-    ensureAdmin(()=>{updateHeaderBadge();});
+    ensureAdmin(()=>{updateHeaderBadge();},st);
   }
 }).catch(()=>{
   if (typeof window.refreshUserTheme === 'function') window.refreshUserTheme();
@@ -13076,6 +13209,7 @@ window.loadOwnerData = loadOwnerData;
 
   async function flushActivity() {
     if (activityFlushInProgress || (pendingClicks <= 0 && !activityQueue.length)) return;
+    if (bauerConnection.disconnected) { scheduleActivityFlush(); return; }
     if (activityFlushTimer) { clearTimeout(activityFlushTimer); activityFlushTimer = null; }
     const events = activityQueue.splice(0, ACTIVITY_BATCH_SIZE);
     if (pendingClicks > 0) {
@@ -13403,10 +13537,12 @@ function persistDraftLocally() {
   } catch {}
 }
 
-async function loadPresentationPlan() {
+async function loadPresentationPlan(retryRead=false) {
   let loaded = null;
+  let fromServer=false;
   try {
-    const res = await api('/api/presentation-plan');
+    const res = await api('/api/presentation-plan',{retryRead});
+    fromServer=true;
     if (res && Array.isArray(res.cities) && res.cities.length) {
       loaded = res;
     }
@@ -13436,7 +13572,7 @@ async function loadPresentationPlan() {
       localStorage.setItem('bauer-presentation-plan', JSON.stringify(activePresentationPlan));
     } catch {}
     // Если произошло автодублирование на новую неделю, сохраняем обновлённый план
-    if (activePresentationPlan && prevWeek && activePresentationPlan.weekNumber !== prevWeek) {
+    if (fromServer && activePresentationPlan && prevWeek && activePresentationPlan.weekNumber !== prevWeek) {
       try {
         await api('/api/presentation-plan', {
           method: 'PUT',
@@ -14767,7 +14903,7 @@ document.addEventListener('keydown', e => {
 });
 
 // Load presentation plan on startup
-loadPresentationPlan().then(() => {
+loadPresentationPlan(true).then(() => {
   try { renderCards(); } catch {}
 }).catch(() => {});
 </script>

@@ -10,32 +10,7 @@ process.on('unhandledRejection', (reason) => {
 
 const fs = require('node:fs');
 const path = require('node:path');
-const os = require('node:os');
-const http = require('node:http');
-
-// Choose the first writable directory from candidates
-function resolveWritableDataDir(preferredDir) {
-  const candidates = [
-    preferredDir,
-    path.join(__dirname, 'data'),
-    path.join(os.tmpdir(), 'bauer-data')
-  ].filter(Boolean);
-
-  for (const candidate of candidates) {
-    try {
-      fs.mkdirSync(candidate, { recursive: true });
-      const testFile = path.join(candidate, `.test-${Date.now()}-${process.pid}`);
-      fs.writeFileSync(testFile, 'test');
-      fs.unlinkSync(testFile);
-      return candidate;
-    } catch (err) {
-      console.warn(`[start.js] Directory "${candidate}" is not writable (${err.message}). Trying next...`);
-    }
-  }
-  const fallback = path.join(os.tmpdir(), 'bauer-data');
-  try { fs.mkdirSync(fallback, { recursive: true }); } catch {}
-  return fallback;
-}
+const { backupBeforeUpgrade } = require('./persistence');
 
 function copySeedFilesIfMissing(targetDir) {
   const seedDir = path.join(__dirname, 'data');
@@ -46,7 +21,7 @@ function copySeedFilesIfMissing(targetDir) {
     const dest = path.join(targetDir, file);
     try {
       if (fs.existsSync(src) && !fs.existsSync(dest)) {
-        fs.copyFileSync(src, dest);
+        fs.copyFileSync(src, dest, fs.constants.COPYFILE_EXCL);
         console.log(`[start.js] Seed file initialized: ${file} -> ${targetDir}`);
       }
     } catch (e) {
@@ -55,8 +30,7 @@ function copySeedFilesIfMissing(targetDir) {
   }
 }
 
-const safeDataDir = resolveWritableDataDir(process.env.BAUER_DATA_DIR || '/data');
-copySeedFilesIfMissing(safeDataDir);
+const safeDataDir = process.env.BAUER_DATA_DIR || '/data';
 process.env.BAUER_DATA_DIR = safeDataDir;
 process.env.HOST = process.env.HOST || '0.0.0.0';
 process.env.PORT = process.env.PORT || '3000';
@@ -67,7 +41,27 @@ const port = Number(process.env.PORT) || 3000;
 const host = process.env.HOST || '0.0.0.0';
 
 try {
+  fs.mkdirSync(safeDataDir, { recursive: true });
+  // The existing Amvera deployment must not initialize a new, empty volume.
+  backupBeforeUpgrade(safeDataDir, process.env.AMVERA === '1' && safeDataDir === '/data');
+  copySeedFilesIfMissing(safeDataDir);
   const { server, store } = createAppServer({ dataDir: safeDataDir });
+
+  let closing = false;
+  function shutdown() {
+    if (closing) return;
+    closing = true;
+    server.close(async () => {
+      try {
+        await store.flush();
+      } catch (err) {
+        console.error('[storage] shutdown flush failed', err.code || err.name);
+        process.exitCode = 1;
+      }
+    });
+  }
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 
   server.on('error', (err) => {
     console.error('SERVER HTTP ERROR:', err && err.stack ? err.stack : err);
@@ -90,5 +84,6 @@ try {
   });
 
 } catch (err) {
-  console.error('FATAL ERROR DURING createAppServer:', err && err.stack ? err.stack : err);
+  console.error('[startup] Cannot open or verify persistent storage:', err.code || err.name, err instanceof SyntaxError ? 'Invalid JSON' : err.message);
+  process.exitCode = 1;
 }

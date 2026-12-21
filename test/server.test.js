@@ -81,6 +81,7 @@ test('BAUER OWNER Account, User Management, Security, Sessions & Audit Log', asy
 
   t.after(async () => {
     await new Promise((resolve) => server.close(resolve));
+    await store.flush();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -1787,5 +1788,102 @@ test('Assignment catalog skips personal answers and saved versions, and preserve
   const result = model.assign({ ...answers[0], targets: [targets[1]] });
   assert.equal(result.layouts[1].data.objections.length, 200);
   assert.deepEqual(result.layouts[1].data.stages[0].objectionIds, [1, 0]);
+});
+
+test('Slow storage never blocks health, status or script reads and does not acknowledge an uncommitted login', async t => {
+  const { replaceFile } = require('../persistence');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bauer-storage-'));
+  let release, started;
+  const gate = new Promise(resolve => { release = resolve; });
+  const writing = new Promise(resolve => { started = resolve; });
+  const counts = {};
+  const { server, store } = createAppServer({
+    dataDir: dir, seedDefaultOwner: false,
+    persistence: { batchMs: 50, write: async (file, json) => {
+      const name = path.basename(file);
+      counts[name] = (counts[name] || 0) + 1;
+      if (name === 'sessions.json') { started(); await gate; }
+      await replaceFile(file, json);
+    } }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    release();
+    await new Promise(resolve => server.close(resolve));
+    await store.flush();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const client = createTestClient(url);
+  let done = false;
+  const setup = client.request('/api/admin/setup', {
+    method: 'POST', body: { login: 'owner_test', password: 'temporary-test' }
+  }).then(r => { done = true; return r; });
+  await writing;
+  for (const endpoint of ['/health', '/api/health', '/api/admin/status', '/api/scripts?compact=1', '/']) {
+    const res = await fetch(url + endpoint, { signal: AbortSignal.timeout(2000) });
+    assert.equal(res.status, 200);
+    await res.arrayBuffer();
+  }
+  assert.equal(done, false);
+  const session = store.getSessions()[0];
+  session.lastActiveAt = 0;
+  store.touchSession(session);
+  release();
+  assert.equal((await setup).status, 200);
+  const baseline = counts['audit.json'] || 0;
+  for (let i = 0; i < 60; ++i) store.logEvent({ action: 'test-' + i });
+  const last = store.getAudit().at(-1).id;
+  await store.flush();
+  const read = name => JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+  assert.equal(read('sessions.json')[0].lastActiveAt, session.lastActiveAt);
+  assert.equal(read('audit.json').at(-1).id, last);
+  assert.equal(counts['audit.json'], baseline + 1);
+  const logout = await client.request('/api/admin/logout', { method: 'POST', body: {} });
+  assert.equal(logout.status, 200);
+  assert.deepEqual(read('sessions.json'), []);
+});
+
+test('A failed atomic write keeps the last file, reports the failure and retries the latest snapshot', async t => {
+  const { createPersistence, replaceFile } = require('../persistence');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bauer-retry-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'audit.json');
+  fs.writeFileSync(file, '[1]');
+  let fail = true;
+  const p = createPersistence({ write: (dest, json) => {
+    if (fail) throw Object.assign(new Error('temporary error'), { code: 'EIO' });
+    return replaceFile(dest, json);
+  } });
+  const records = [1, 2];
+  const change = p.writer(file, () => records);
+  change(true);
+  await assert.rejects(p.flushAll(), { code: 'EIO' });
+  assert.equal(fs.readFileSync(file, 'utf8'), '[1]');
+  fail = false;
+  records.push(3);
+  change(true);
+  await p.flushAll();
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), records);
+});
+
+test('Pre-upgrade backup is verified once, invalid storage is never silently reset', t => {
+  const { backupBeforeUpgrade } = require('../persistence');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bauer-upgrade-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.throws(() => backupBeforeUpgrade(dir, true));
+  const app = path.join(dir, 'app-data.json');
+  const userFile = path.join(dir, 'users.json');
+  const original = JSON.stringify({ layouts: [{ name: 'Договор', data: { title: 'Исходный текст' } }] });
+  fs.writeFileSync(app, original);
+  assert.throws(() => backupBeforeUpgrade(dir));
+  fs.writeFileSync(userFile, '[]');
+  backupBeforeUpgrade(dir);
+  fs.writeFileSync(app, '{"layouts":[]}');
+  backupBeforeUpgrade(dir);
+  assert.equal(fs.readFileSync(path.join(dir, '.before-async-storage-v1', 'app-data.json'), 'utf8'), original);
+  fs.writeFileSync(app, '{"corrupt"');
+  assert.throws(() => createAppServer({ dataDir: dir }));
+  assert.equal(fs.readFileSync(app, 'utf8'), '{"corrupt"');
 });
 
